@@ -115,6 +115,7 @@ function fixture(resolveAgentForInstance?: CloudflareAgentResolver, mount?: () =
 		return {
 			instance,
 			sql,
+			pending,
 			store: prepared.submissionStore,
 			async records(): Promise<ConversationRecord[]> {
 				return (
@@ -557,5 +558,52 @@ describe('MCP connections through the coordinator', () => {
 		await alice.send();
 		await alice.drain();
 		expect([server.sessions, server.openStreams, server.deletes]).toEqual([2, 0, 2]);
+	});
+});
+
+describe('observe() deliveries at invocation boundaries', () => {
+	it("hands a request only its own deliveries while another instance's are pending", async () => {
+		let release!: () => void;
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let hold = false;
+		let heldDeliveries = 0;
+		const stop = observe(() => {
+			if (!hold) return;
+			heldDeliveries += 1;
+			return held;
+		});
+		const tracked = (promises: Promise<unknown>[]) => {
+			let done = false;
+			void Promise.all(promises).then(() => {
+				done = true;
+			});
+			return () => done;
+		};
+		const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+		try {
+			const { cell } = fixture();
+			const alice = cell('alice');
+			const bob = cell('bob');
+
+			hold = true;
+			expect((await bob.send())?.status).toBe(202);
+			hold = false;
+			expect((await alice.send())?.status).toBe(202);
+			expect(heldDeliveries).toBeGreaterThan(0);
+
+			const aliceDone = tracked(alice.pending.splice(0));
+			const bobDone = tracked(bob.pending.splice(0));
+			await tick();
+			expect([aliceDone(), bobDone()]).toEqual([true, false]);
+
+			release();
+			await tick();
+			expect(bobDone()).toBe(true);
+		} finally {
+			stop();
+			release();
+		}
 	});
 });

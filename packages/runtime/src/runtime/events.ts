@@ -1,5 +1,6 @@
 /** Global, isolate-scoped subscription to live Flue runtime activity. */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createObservation, type FlueObservationSubscriber } from '../observation.ts';
 import type {
 	FlueEvent,
@@ -61,6 +62,24 @@ export function observe(subscriber: FlueEventSubscriber): () => void {
 const inFlightDeliveries = new Set<Promise<unknown>>();
 
 /**
+ * Deliveries emitted inside one invocation (an alarm pass or a request),
+ * tracked apart from the isolate-wide set. One isolate hosts many Durable
+ * Objects, so an invocation that handed the isolate-wide set to its
+ * `waitUntil` would wait on promises other objects' invocations created, and
+ * a runtime that only notices a `waitUntil` settle while its own invocation
+ * has work left could keep that invocation open forever.
+ */
+const invocationDeliveries = new AsyncLocalStorage<Set<Promise<unknown>>>();
+
+/**
+ * Internal: run one invocation so that {@link drainGlobalEventDeliveries}
+ * called within it waits only for the deliveries it emitted.
+ */
+export function withEventDeliveryScope<T>(callback: () => T): T {
+	return invocationDeliveries.run(new Set(), callback);
+}
+
+/**
  * Internal: dispatch a single event to every registered subscriber.
  * Called from `createFlueContext`'s `emitEvent` after the per-context
  * subscribers have run.
@@ -74,8 +93,13 @@ export function dispatchGlobalEvent(
 	for (const subscriber of [...subscribers]) {
 		try {
 			const delivery = Promise.resolve(subscriber(observation, ctx)).catch(reportSubscriberFailure);
+			const invocation = invocationDeliveries.getStore();
 			inFlightDeliveries.add(delivery);
-			void delivery.finally(() => inFlightDeliveries.delete(delivery));
+			invocation?.add(delivery);
+			void delivery.finally(() => {
+				inFlightDeliveries.delete(delivery);
+				invocation?.delete(delivery);
+			});
 		} catch (error) {
 			reportSubscriberFailure(error);
 		}
@@ -83,14 +107,16 @@ export function dispatchGlobalEvent(
 }
 
 /**
- * Internal: settle every subscriber delivery in flight at call time. Never
- * rejects (failures were already contained and logged per delivery). Handed
- * to `ctx.waitUntil` at Cloudflare invocation boundaries; a no-op when
- * nothing is pending.
+ * Internal: settle the subscriber deliveries in flight at call time — only
+ * the current invocation's inside {@link withEventDeliveryScope}, otherwise
+ * every one in the isolate. Never rejects (failures were already contained
+ * and logged per delivery). Handed to `ctx.waitUntil` at Cloudflare
+ * invocation boundaries; a no-op when nothing is pending.
  */
 export function drainGlobalEventDeliveries(): Promise<void> {
-	if (inFlightDeliveries.size === 0) return Promise.resolve();
-	return Promise.allSettled([...inFlightDeliveries]).then(() => undefined);
+	const pending = invocationDeliveries.getStore() ?? inFlightDeliveries;
+	if (pending.size === 0) return Promise.resolve();
+	return Promise.allSettled([...pending]).then(() => undefined);
 }
 
 function reportSubscriberFailure(error: unknown): void {

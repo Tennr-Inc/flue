@@ -46,6 +46,7 @@ import {
 	type CoordinatorEventEmitter,
 	createCoordinatorEventEmitter,
 	drainGlobalEventDeliveries,
+	withEventDeliveryScope,
 } from '../runtime/events.ts';
 import type {
 	ToolApprovalResolutionInput,
@@ -419,8 +420,12 @@ class CloudflareAgentCoordinator {
 	private supervisorChain: Promise<void> = Promise.resolve();
 
 	drainSubmissions(wakeSlot?: unknown): Promise<void> {
+		// The scope covers the attempt fibers this pass starts, so each
+		// fiber's tail drains its own settlement events and nothing else.
 		const pass = this.supervisorChain.then(() =>
-			this.runWithInstanceContext(() => this.supervisorPass(wakeSlot)),
+			withEventDeliveryScope(() =>
+				this.runWithInstanceContext(() => this.supervisorPass(wakeSlot)),
+			),
 		);
 		// The chain absorbs rejections so one failed pass can't wedge every
 		// later one; the caller's `pass` still rejects, preserving the SDK's
@@ -522,15 +527,17 @@ class CloudflareAgentCoordinator {
 	}
 
 	onRequest(request: Request): Promise<Response | null> {
-		return this.runWithInstanceContext(async () => {
-			try {
-				return await this.routeRequest(request);
-			} finally {
-				// Admission-side observe() emissions (submission_queued, abort
-				// advisories) must survive the request invocation ending.
-				this.instance.ctx.waitUntil?.(drainGlobalEventDeliveries());
-			}
-		});
+		return withEventDeliveryScope(() =>
+			this.runWithInstanceContext(async () => {
+				try {
+					return await this.routeRequest(request);
+				} finally {
+					// Admission-side observe() emissions (submission_queued, abort
+					// advisories) must survive the request invocation ending.
+					this.instance.ctx.waitUntil?.(drainGlobalEventDeliveries());
+				}
+			}),
+		);
 	}
 
 	async resolveToolApproval(input: ToolApprovalResolutionInput): Promise<ToolApproval> {
